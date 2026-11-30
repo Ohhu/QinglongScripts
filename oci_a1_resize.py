@@ -237,7 +237,7 @@ def positive_number(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
-def check_capacity(client, models, no_retry, tenancy_id, instance):
+def check_capacity(client, models, retry, tenancy_id, instance):
     wanted = models.CreateCapacityReportShapeAvailabilityDetails(
         fault_domain=instance.fault_domain, instance_shape=SHAPE,
         instance_shape_config=models.CapacityReportInstanceShapeConfig(ocpus=CPU, memory_in_gbs=MEMORY),
@@ -246,7 +246,7 @@ def check_capacity(client, models, no_retry, tenancy_id, instance):
         compartment_id=tenancy_id, availability_domain=instance.availability_domain,
         shape_availabilities=[wanted],
     )
-    report = client.create_compute_capacity_report(query, retry_strategy=no_retry).data
+    report = retry(lambda: client.create_compute_capacity_report(query)).data
     if report.availability_domain != instance.availability_domain:
         raise ConfigError("容量报告返回了其他可用性域，未提交。")
     rows = report.shape_availabilities or []
@@ -301,9 +301,23 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
     client.base_client.session.max_redirects = 0  # 307/308 otherwise resend the PUT.
     no_retry = oci.retry.NoneRetryStrategy()
     models = oci.core.models
+
+    def read_with_retry(call):
+        """Reads are idempotent; retry a stalled link briefly. The PUT never uses this."""
+        pause = 2
+        for attempt in (1, 2, 3):
+            try:
+                return call()
+            except oci.exceptions.RequestException as exc:
+                if attempt == 3:
+                    raise
+                print("只读请求失败（{}），{} 秒后重试。".format(type(exc).__name__, pause))
+                time.sleep(pause)
+                pause = 5
+
     marker = marker_path(state_dir, instance_id)
     before_get = accepted_event(marker)
-    result = client.get_instance(instance_id, retry_strategy=no_retry)
+    result = read_with_retry(lambda: client.get_instance(instance_id))
     instance = result.data
     if instance.id != instance_id or instance.shape != SHAPE:
         raise ConfigError("实例 ID 不匹配或不是 VM.Standard.A1.Flex，未提交。")
@@ -324,7 +338,7 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
         return 0
     if not instance.availability_domain or not instance.fault_domain:
         raise ConfigError("无法确定现有实例的 AD/FD，未提交。")
-    available = check_capacity(client, models, no_retry, tenancy_id, instance)
+    available = check_capacity(client, models, read_with_retry, tenancy_id, instance)
     print("{} / {}，当前 {:g} OCPU / {:g} GB；4 OCPU / 24 GB：{}。".format(
         instance.availability_domain, instance.fault_domain, cfg.ocpus, cfg.memory_in_gbs,
         "有容量" if available else "暂无容量"))
@@ -376,7 +390,7 @@ def main():
             file_location=os.environ.get("OCI_CONFIG_FILE", DEFAULT_CONFIG),
             profile_name=os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT"))
         oci.config.validate_config(config)
-        client = oci.core.ComputeClient(config, timeout=(5, 30), retry_strategy=oci.retry.NoneRetryStrategy())
+        client = oci.core.ComputeClient(config, timeout=(10, 20), retry_strategy=oci.retry.NoneRetryStrategy())
         return run_once(client, config["tenancy"], instance_id, apply=apply, state_dir=state_dir)
     except ConfigError as exc:
         print(exc)
@@ -385,7 +399,8 @@ def main():
         if exc.status == 429:
             print("请延长任务间隔。")
     except Exception as exc:
-        print("任务失败（{}），请检查签名配置、网络及持久目录；不自动重试。".format(type(exc).__name__))
+        print("任务失败（{}）：{}".format(type(exc).__name__, str(exc)[:300]))
+        print("请检查签名配置、网络及持久目录；未提交更新。")
     return 1
 
 
