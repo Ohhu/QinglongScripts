@@ -26,22 +26,37 @@ new Env('OCI A1 原地升配')
   OCI_RESIZE_MODE     默认 check：仅查容量。apply 才能提交升配。
   OCI_RESIZE_ACK      apply 必填：ACCEPT_COST_AND_REBOOT。4+24 整月运行超出目前 A1
                       免费额度，升配可能会重启；此值不是 Oracle 凭据。
-  OCI_RESIZE_STATE_DIR  默认 /ql/data/oci-a1-resize；apply 使用可写的持久卷。
+  OCI_RESIZE_STATE_DIR  默认 /ql/data/oci-a1-resize；提交记录与通知回执共用可写持久卷。
+  TG_NOTIFY_CONFIG    复用青龙的 BotToken|ChatID|APIHost；APIHost 留空（保留末尾 |）
+                      使用 https://api.telegram.org，也可填可信的 HTTPS 代理地址。
 
 每台实例只在一个青龙面板调度；并发任务必须共用支持排他创建的状态目录。
 一轮最多提交一次，不在进程内重试。受理或结果未知后保留 .pending 标记，后续只核对
 实例。若长期未变更：先禁用任务，去 OCI 核对配置、工作请求和审计；仅在确认更新
 未提交、被拒绝或已失败，且没有在途请求后，手动删除日志指明的标记再启用。
-标记内容含提交前的 UTC 时间，可用于对照审计。达到目标后可禁用任务。
+只有本任务取得这次 PUT 的 OCI 受理回执，且随后的查询确认实例以 4 OCPU / 24 GB 运行时才通知。
+旧版或结果未知的请求只有 .pending 不会补报成功，需到控制台核实。
+TG 确认成功后不再重复发送。直发失败会尝试青龙系统通知，后续按退避时间重试 TG；
+若 TG 已收件但响应丢失，或进程在回执写入前退出，重试可能重复。收到 TG 成功消息后可禁用任务。
 """
 
+import builtins
+from contextlib import closing
 import hashlib
+import html
+import json
 import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
 
 SHAPE = "VM.Standard.A1.Flex"
@@ -76,15 +91,15 @@ def marker_path(state_dir, instance_id):
     return Path(state_dir) / (tag + ".pending")
 
 
-def reserve_submission(path):
-    """Across overlapping runs, only the process that creates this marker may submit."""
+def write_once(path, contents):
+    """Create one durable record; never overwrite a concurrent attempt."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w", encoding="ascii") as out:
-        out.write(datetime.now(timezone.utc).isoformat() + " 4 OCPU / 24 GB\n")
+    with os.fdopen(fd, "wb") as out:
+        out.write(contents)
         out.flush()
         os.fsync(out.fileno())
     if hasattr(os, "O_DIRECTORY"):
@@ -94,6 +109,128 @@ def reserve_submission(path):
         finally:
             os.close(directory)
     return True
+
+
+def reserve_submission(marker):
+    contents = "{} 4 OCPU / 24 GB {}\n".format(datetime.now(timezone.utc).isoformat(), uuid4().hex).encode("ascii")
+    return hashlib.sha256(contents).hexdigest() if write_once(marker, contents) else None
+
+
+def acceptance_path(marker, event):
+    return marker.with_suffix(".{}.accepted".format(event))
+
+
+def record_acceptance(marker, event, headers):
+    request_id = headers.get("opc-work-request-id") or headers.get("opc-request-id") or ""
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9./:_-]{0,512}", request_id):
+        request_id = ""
+    write_once(acceptance_path(marker, event), (event + "\n" + request_id + "\n").encode("ascii"))
+
+
+def accepted_event(marker):
+    try:
+        with marker.open("rb") as source:
+            contents = source.read(257)
+        if not contents.strip() or len(contents) > 256:
+            return None
+        event = hashlib.sha256(contents).hexdigest()
+        with acceptance_path(marker, event).open("rb") as receipt:
+            return event if receipt.readline(66) == (event + "\n").encode("ascii") else None
+    except FileNotFoundError:
+        return None
+
+
+class NoTelegramRedirect(HTTPRedirectHandler):
+    # The bot token is in the URL. Never follow a relay's redirect to a different URL.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def send_success_telegram(title, body):
+    """Return (accepted, retry_after_seconds); never log URLs, response text or secrets."""
+    parts = [x.strip() for x in os.getenv("TG_NOTIFY_CONFIG", "").split("|")]
+    if len(parts) != 3 or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", parts[0]) or not parts[1]:
+        print("[通知] 缺少有效的 TG_NOTIFY_CONFIG（BotToken|ChatID|APIHost）。")
+        return False, 0
+    token, chat_id, host = parts
+    host = (host or "https://api.telegram.org").rstrip("/")
+    try:
+        url = urlsplit(host)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.password is not None or url.query or url.fragment or "\\" in host
+                or any(c.isspace() or ord(c) < 32 for c in host)):
+            raise ValueError("invalid APIHost")
+        payload = {"chat_id": chat_id, "text": "<b>{}</b>\n{}".format(html.escape(title), html.escape(body)),
+                   "parse_mode": "HTML", "disable_web_page_preview": True}
+        request = Request("{}/bot{}/sendMessage".format(host, token), method="POST",
+                          data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        try:
+            reply = build_opener(NoTelegramRedirect()).open(request, timeout=10)
+        except HTTPError as exc:
+            reply = exc  # Telegram returns retry_after in the JSON body of a 429.
+        with reply:
+            status = reply.getcode()
+            data = json.loads(reply.read(32768))
+        if isinstance(data, dict):
+            result = data.get("result")
+            if (status == 200 and data.get("ok") is True and isinstance(result, dict)
+                    and type(result.get("message_id")) is int):
+                return True, 0
+            params = data.get("parameters")
+            if (status == 429 or data.get("error_code") == 429) and isinstance(params, dict):
+                delay = params.get("retry_after")
+                if type(delay) is int and 0 < delay <= 2**31 - 1:
+                    print("[通知] Telegram 限流，将按指定时间重试。")
+                    return False, delay
+        print("[通知] Telegram 未确认发送（HTTP {}）。".format(status))
+    except Exception as exc:
+        print("[通知] Telegram 配置、网络或响应异常（{}）。".format(type(exc).__name__))
+    return False, 0
+
+
+def send_panel_fallback(title, body):
+    api = getattr(builtins, "QLAPI", None)
+    if api is None:
+        return False
+    try:
+        response = api.systemNotify({"title": title, "content": body})
+        return response is not False and (not isinstance(response, dict) or response.get("code") == 200)
+    except Exception:
+        return False
+
+
+def notify_confirmed(instance, marker, event):
+    # The GET must follow this attempt's acceptance; ignore stale or replaced markers.
+    if not event or accepted_event(marker) != event:
+        return 0
+    title = "OCI A1 已确认运行于 4 OCPU / 24 GB"
+    name = " ".join((instance.display_name or "A1 实例").split())[:200]
+    body = "实例：{}\n可用性域：{}\n规格：4 OCPU / 24 GB\n状态：运行中".format(
+        name, instance.availability_domain or "未知")
+    # Serialize delivery across cron processes; a crash releases the SQLite lock.
+    try:
+        with closing(sqlite3.connect(str(marker.with_suffix(".notify.sqlite3")), timeout=2)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS delivery "
+                       "(event TEXT PRIMARY KEY, tg_ok INTEGER, panel_ok INTEGER, next_try REAL)")
+            db.execute("INSERT OR IGNORE INTO delivery VALUES (?, 0, 0, 0)", (event,))
+            tg_ok, panel_ok, next_try = db.execute(
+                "SELECT tg_ok, panel_ok, next_try FROM delivery WHERE event=?", (event,)).fetchone()
+            if tg_ok or time.time() < next_try:
+                return 0
+            ok, delay = send_success_telegram(title, body)
+            if not ok and not panel_ok:
+                panel_ok = send_panel_fallback(title, body + "\nTelegram 直发未确认，稍后重试。")
+            db.execute("UPDATE delivery SET tg_ok=?, panel_ok=?, next_try=? WHERE event=?",
+                       (ok, panel_ok, 0 if ok else time.time() + max(600, delay), event))
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorname", "") in ("SQLITE_BUSY", "SQLITE_LOCKED"):
+            print("[通知] 其他任务正在处理回执，本轮跳过。")
+            return 0
+        print("[通知] 无法保存或读取回执，请检查状态卷（{}）。".format(type(exc).__name__))
+        return 1
+    print("[通知] Telegram 已确认发送。" if ok else "[通知] TG 未确认，保留待投递状态。")
+    return 0 if ok else 1
 
 
 def positive_number(value):
@@ -164,6 +301,8 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
     client.base_client.session.max_redirects = 0  # 307/308 otherwise resend the PUT.
     no_retry = oci.retry.NoneRetryStrategy()
     models = oci.core.models
+    marker = marker_path(state_dir, instance_id)
+    before_get = accepted_event(marker)
     result = client.get_instance(instance_id, retry_strategy=no_retry)
     instance = result.data
     if instance.id != instance_id or instance.shape != SHAPE:
@@ -175,12 +314,11 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
     if not cfg or not positive_number(cfg.ocpus) or not positive_number(cfg.memory_in_gbs):
         raise ConfigError("当前 CPU 或内存读数不完整，未提交。")
     if (cfg.ocpus, cfg.memory_in_gbs) == (CPU, MEMORY):
-        print("已核实实例正在以 4 OCPU / 24 GB 运行；无需变更，可禁用任务。")
-        return 0
+        print("已核实实例正在以 4 OCPU / 24 GB 运行；无需变更。")
+        return notify_confirmed(instance, marker, before_get) if before_get else 0
     if cfg.ocpus > CPU or cfg.memory_in_gbs > MEMORY:
         print("当前配置至少一项已高于目标，不执行降配。")
         return 0
-    marker = marker_path(state_dir, instance_id)
     if apply and marker.exists():
         print("实例未达到目标，但已有提交记录 {}；本轮不重发，请核对 OCI。".format(marker))
         return 0
@@ -199,7 +337,8 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
         raise ConfigError("实例缺少有效 ETag，未提交。")
     target = models.UpdateInstanceDetails(shape_config=models.UpdateInstanceShapeConfigDetails(
         ocpus=CPU, memory_in_gbs=MEMORY))
-    if not reserve_submission(marker):
+    event = reserve_submission(marker)
+    if not event:
         print("另一轮任务已有提交记录，本轮跳过。")
         return 0
     try:
@@ -211,6 +350,11 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
         return 1
     if response.status not in (200, 202):
         print("收到意外的更新响应；保留标记 {}，请核对 OCI。".format(marker))
+        return 1
+    try:
+        record_acceptance(marker, event, getattr(response, "headers", None) or {})
+    except OSError as exc:
+        print("OCI 已受理，但本次通知回执未能保存（{}）；保留提交记录，不重发升配。".format(type(exc).__name__))
         return 1
     print("OCI 已受理升配；下一轮将核对实际规格。提交记录：{}".format(marker))
     return 0
