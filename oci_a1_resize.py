@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-cron: */10 * * * *
+cron: */2 * * * *
 new Env('OCI A1 原地升配')
 
 每轮只检查一台现有的 VM.Standard.A1.Flex，仅在原 AD/FD 有货时申请 4 OCPU、24 GB。
 不会创建、删除、手动停止实例或更换容错域。容量报告不是预留；受理不等于完成。
+青龙最小间隔为 1 分钟；apply 模式每轮开头随机等待 0-5 秒，避免所有轮询挤在同一秒读取同一容量池。
 
 青龙部署：
   1. 依赖管理 → Python3 → 安装 oci（Oracle 官方 Python SDK 2.x）。
@@ -48,6 +49,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import sys
@@ -294,6 +296,10 @@ def on_update_rejection(exc, marker):
 
 def run_once(client, tenancy_id, instance_id, *, apply, state_dir):
     import oci
+
+    if apply:
+        # 固定秒触发的轮询会同时读同一个容量池；先错峰再开始整轮读写。
+        time.sleep(random.uniform(0, 5))
 
     # BaseClient can replay HTTP requests on malformed response headers independently
     # of NoneRetryStrategy. This is a one-shot process; do not replay a possible PUT.
