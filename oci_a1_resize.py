@@ -6,7 +6,8 @@ new Env('OCI A1 原地升配')
 
 每轮只检查一台现有的 VM.Standard.A1.Flex，仅在原 AD/FD 有货时申请 4 OCPU、24 GB。
 不会创建、删除、手动停止实例或更换容错域。容量报告不是预留；受理不等于完成。
-青龙最小间隔为 1 分钟；apply 模式每轮开头随机等待 0-5 秒，避免所有轮询挤在同一秒读取同一容量池。
+青龙每 2 分钟尝试启动任务。check 只跑一轮。apply 启动时错峰 0-5 秒，缺容量时在
+上一轮结束后随机等 3-6 秒再开始下一轮。同一实例同时只运行一个轮询进程。
 
 青龙部署：
   1. 依赖管理 → Python3 → 安装 oci（Oracle 官方 Python SDK 2.x）。
@@ -27,34 +28,35 @@ new Env('OCI A1 原地升配')
   OCI_RESIZE_MODE     默认 check：仅查容量。apply 才能提交升配。
   OCI_RESIZE_ACK      apply 必填：ACCEPT_COST_AND_REBOOT。4+24 整月运行超出目前 A1
                       免费额度，升配可能会重启；此值不是 Oracle 凭据。
-  OCI_RESIZE_STATE_DIR  默认 /ql/data/oci-a1-resize；提交记录与通知回执共用可写持久卷。
-  OCI_RESIZE_ATTEMPTS   每轮最多提交几次，默认 2（1-5）；只统计真正发出的 PUT。
+  OCI_RESIZE_STATE_DIR  默认 /ql/data/oci-a1-resize。提交标记、累计次数与通知回执都保存在此持久卷。
+  OCI_RESIZE_ATTEMPTS   每轮最多尝试提交几次，默认 2（1-5）。
   OCI_RESIZE_GAP_SECONDS  两次提交之间隔几秒，默认 5（1-60）。
-  OCI_RESIZE_RUN_BUDGET_SECONDS  一轮的总时长上限，默认 75（30-110）。OCI 单次只读耗时
-                      实测 2-18 秒，链路抖动时靠它保证本轮不拖过青龙的 2 分钟调度周期。
+  OCI_RESIZE_RUN_BUDGET_SECONDS  每轮可开始新提交的时间预算，默认 75 秒（30-110）。
   TG_NOTIFY_CONFIG    复用青龙的 BotToken|ChatID|APIHost；APIHost 留空（保留末尾 |）
                       使用 https://api.telegram.org，也可填可信的 HTTPS 代理地址。
 
-每台实例只在一个青龙面板调度；并发任务必须共用支持排他创建的状态目录。
-apply 模式下一轮最多提交 OCI_RESIZE_ATTEMPTS 次（默认 2），每次间隔 OCI_RESIZE_GAP_SECONDS。
+每台实例只在一个青龙面板调度，状态目录须支持文件锁。保持定时任务启用，进程退出后
+由下次 cron 重新启动。支持实例模式的青龙请在「编辑任务 → 实例模式」选「多实例」，
+让持锁进程跑完，重复启动的进程会自行退出。累计轮数和提交尝试数从启用新版起按实例统计，
+每次调用升配 API 前落盘，同一轮的首次提交同时计一轮。
+同一轮内仍使用 OCI_RESIZE_ATTEMPTS 和 OCI_RESIZE_GAP_SECONDS。
 apply 不查容量报告：CreateComputeCapacityReport 只描述「该 AD 还能新建多少」，对原地升配没有
 预测力（报告说有时 500，说没有时宿主仍可能有空位），还多花一次慢调用；check 模式才查。
 只有本任务取得这次 PUT 的 OCI 受理回执（200/202），且随后的查询确认实例以 4 OCPU / 24 GB
 运行时才通知。
-5xx、超时等「结果未知」不会永久锁住任务：OCI 对失败的 PUT 也会生成工作请求（缺容量时当场
-FAILED），所以提交后回读实例、查询该次提交的工作请求或该实例的在途请求
+遇到 5xx、超时等结果未知的情况时，OCI 可能已经生成工作请求。任务会回读实例，
+查询该次提交的工作请求或该实例的在途请求
 （oci.work_requests.WorkRequestClient，需 inspect work-requests 权限）；实例未变且无在途
-请求即判为未受理，删除标记、重新提交。回读失败或请求仍在处理中则保留标记，下一轮再核对：
-标记里记着写入者的 pid，写它的进程还在就绝不重发，进程没了即视为未被受理；旧格式标记
-（无 pid）才按 90 秒的单轮执行时长兜底。缺少工作请求权限或 SDK 无此接口时同样按标记判断，
-宁可多提交一次也不让任务停摆。
+请求时可重新提交。读不到实例或工作请求时保留标记，下次定时核对。中断后遇到未满 90 秒的
+标记会先等待 OCI 状态同步。遇到 429 至少退避 2 分钟，并遵守更长的 Retry-After。
 旧版或结果未知的请求只有 .pending 不会补报成功，需到控制台核实。
 TG 确认成功后不再重复发送。直发失败会尝试青龙系统通知，后续按退避时间重试 TG；
 若 TG 已收件但响应丢失，或进程在回执写入前退出，重试可能重复。收到 TG 成功消息后可禁用任务。
 """
 
 import builtins
-from contextlib import closing
+from contextlib import closing, contextmanager
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import json
@@ -79,8 +81,7 @@ ACK = "ACCEPT_COST_AND_REBOOT"
 DEFAULT_STATE = "/ql/data/oci-a1-resize"
 DEFAULT_CONFIG = "/ql/data/config/oci/config"
 INSTANCE_OCID = re.compile(r"ocid1\.instance\.[a-z0-9-]+\.[a-z0-9-]+\.[a-z0-9.-]+")
-# 单轮最长执行时间（0-5 秒错峰 + 只读重试 + 20 秒 PUT 超时，实测 23-36 秒）：
-# 标记比这更老，说明写下它的进程已经结束。真正的「在途」判断靠工作请求，不靠时间。
+# 已提交或意外退出后，给实例和工作请求列表留出状态同步时间。
 STALE_SECONDS = 90
 
 
@@ -104,7 +105,7 @@ def settings(env):
 
 
 def attempt_plan(env):
-    """每轮提交次数与间隔；上限保守，避免把一轮拖过青龙调度周期。"""
+    """同一轮内的提交次数、间隔与时间预算。"""
     def number(name, default, low, high):
         raw = env.get(name, "").strip()
         if not raw:
@@ -125,6 +126,118 @@ def attempt_plan(env):
 def marker_path(state_dir, instance_id):
     tag = hashlib.sha256(instance_id.encode("ascii")).hexdigest()[:24]
     return Path(state_dir) / (tag + ".pending")
+
+
+@contextmanager
+def polling_database(marker):
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(marker.with_suffix(".notify.sqlite3")))) as db:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS polling (id INTEGER PRIMARY KEY, "
+                       "rounds INTEGER NOT NULL, attempts INTEGER NOT NULL, retry_at REAL NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO polling VALUES (1, 0, 0, 0)")
+        yield db
+
+
+def existing_polling_state(db):
+    # Legacy notification databases may have only the delivery table.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'polling'").fetchone():
+        return db.execute("SELECT rounds, attempts, retry_at FROM polling WHERE id = 1").fetchone()
+    return None
+
+
+def cooling_down(retry_at):
+    remaining = math.ceil(retry_at - time.time())
+    if remaining > 0:
+        print("OCI 限流退避还剩 {} 秒，等待后续定时启动。".format(remaining))
+        return True
+    return False
+
+
+def record_attempt(stats, attempt):
+    # Commit at dispatch so a killed worker cannot lose an in-flight attempt.
+    with stats:
+        stats.execute("UPDATE polling SET rounds = rounds + ?, attempts = attempts + 1 WHERE id = 1",
+                      (int(attempt == 1),))
+        rounds, total = stats.execute("SELECT rounds, attempts FROM polling WHERE id = 1").fetchone()
+        print("累计第 {} 轮，本轮第 {} 次提交（累计第 {} 次），申请 4 OCPU / 24 GB。".format(
+            rounds, attempt, total), flush=True)
+
+
+def rate_limit_delay(headers):
+    value = headers.get("retry-after") or headers.get("Retry-After") or ""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = math.ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            seconds = 0
+    return max(120, seconds)
+
+
+def record_rate_limit(stats, exc):
+    delay = rate_limit_delay(getattr(exc, "headers", None) or {})
+    with stats:
+        stats.execute("UPDATE polling SET retry_at = MAX(retry_at, ?) WHERE id = 1", (time.time() + delay,))
+    print("OCI 限流（429），至少等 {} 秒，由青龙定时恢复。".format(delay))
+
+
+def poll_for_capacity(marker, run_round):
+    import fcntl
+    import oci
+
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep the lock file's inode stable. The kernel releases the lock on any process exit.
+    with marker.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("同一实例已有轮询任务在运行，本次定时启动退出。")
+            return 0
+
+        with polling_database(marker) as stats:
+            rounds, total, retry_at = existing_polling_state(stats)
+            print("本实例自启用统计以来累计抢占 {} 轮，提交尝试 {} 次。".format(rounds, total), flush=True)
+            if cooling_down(retry_at):
+                return 0
+
+            time.sleep(random.uniform(0, 5))
+            while True:
+                try:
+                    code = run_round(stats)
+                except oci.exceptions.ServiceError as exc:
+                    if exc.status != 429:
+                        raise
+                    record_rate_limit(stats, exc)
+                    return 1
+                if code is not None:
+                    return code
+                delay = random.uniform(3, 6)
+                print("本轮结束，{:.1f} 秒后开始下一轮。".format(delay), flush=True)
+                time.sleep(delay)
+                retry_at, = stats.execute("SELECT retry_at FROM polling WHERE id = 1").fetchone()
+                if cooling_down(retry_at):
+                    return 0
+
+
+def run_check(marker, run_round):
+    import oci
+
+    path = marker.with_suffix(".notify.sqlite3")
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            state = existing_polling_state(db)
+        if state and cooling_down(state[2]):
+            return 0
+    try:
+        return run_round()
+    except oci.exceptions.ServiceError as exc:
+        if exc.status != 429:
+            raise
+        with polling_database(marker) as stats:
+            record_rate_limit(stats, exc)
+        return 1
 
 
 def write_once(path, contents):
@@ -158,9 +271,12 @@ def acceptance_path(marker, event):
 
 
 def record_acceptance(marker, event, headers):
-    request_id = headers.get("opc-work-request-id") or headers.get("opc-request-id") or ""
+    work_id = headers.get("opc-work-request-id")
+    request_id = work_id or headers.get("opc-request-id") or ""
     if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9./:_-]{0,512}", request_id):
         request_id = ""
+    if work_id and request_id:
+        request_id = "work-request=" + request_id
     write_once(acceptance_path(marker, event), (event + "\n" + request_id + "\n").encode("ascii"))
 
 
@@ -175,6 +291,16 @@ def accepted_event(marker):
             return event if receipt.readline(66) == (event + "\n").encode("ascii") else None
     except FileNotFoundError:
         return None
+
+
+def accepted_work_request_id(marker, event):
+    with acceptance_path(marker, event).open("rb") as receipt:
+        receipt.readline(66)
+        value = receipt.readline(540).strip().decode("ascii")
+    if value.startswith("work-request="):
+        return value[len("work-request="):]
+    # Older receipts stored either an OCID or the HTTP request ID on this line.
+    return value if value.startswith("ocid1.") else None
 
 
 def marker_age(marker):
@@ -210,7 +336,7 @@ def marker_writer_alive(marker):
         return False
 
 
-def update_in_flight(reader, read_with_retry, tenancy_id, instance_id):
+def update_in_flight(reader, read_with_retry, compartment_id, instance_id):
     """True/False when OCI lists running updates for the instance; None if unreadable."""
     try:
         call = reader.list_work_requests
@@ -218,16 +344,23 @@ def update_in_flight(reader, read_with_retry, tenancy_id, instance_id):
         print("查不了进行中的更新（oci SDK 版本旧）。")
         return None
     try:
-        answer = read_with_retry(lambda: call(tenancy_id, resource_id=instance_id))
+        page = {}
+        while True:
+            answer = read_with_retry(lambda: call(compartment_id, resource_id=instance_id, **page))
+            for item in answer.data or []:
+                if (getattr(item, "operation_type", "") == "UPDATE_INSTANCE"
+                        and getattr(item, "status", "") in ("ACCEPTED", "IN_PROGRESS", "CANCELING")):
+                    return True
+            token = (getattr(answer, "headers", None) or {}).get("opc-next-page")
+            if not token:
+                return False
+            page["page"] = token
     except Exception as exc:
+        if getattr(exc, "status", None) == 429:
+            raise
         # Missing work-request permission and a stalled link both mean "cannot confirm".
         print("查不到 OCI 更新任务（{}），改看实例规格。".format(exc_label(exc)))
         return None
-    for item in answer.data or []:
-        if (getattr(item, "operation_type", "") == "UPDATE_INSTANCE"
-                and getattr(item, "status", "") in ("ACCEPTED", "IN_PROGRESS", "CANCELING")):
-            return True
-    return False
 
 
 def work_request_status(reader, read_with_retry, request_id):
@@ -239,6 +372,8 @@ def work_request_status(reader, read_with_retry, request_id):
     try:
         item = read_with_retry(lambda: call(request_id)).data
     except Exception as exc:
+        if getattr(exc, "status", None) == 429:
+            raise
         print("查不到这次更新任务的状态（{}）。".format(exc_label(exc)))
         return None
     status = str(getattr(item, "status", "")).upper()
@@ -337,6 +472,9 @@ def notify_confirmed(instance, marker, event):
                 "SELECT tg_ok, panel_ok, next_try FROM delivery WHERE event=?", (event,)).fetchone()
             if tg_ok or time.time() < next_try:
                 return 0
+            counts = existing_polling_state(db)
+            if counts:
+                body += "\n累计抢占 {} 轮，提交尝试 {} 次".format(counts[0], counts[1])
             ok, delay = send_success_telegram(title, body)
             if not ok and not panel_ok:
                 panel_ok = send_panel_fallback(title, body + "\nTelegram 直发未确认，稍后重试。")
@@ -401,10 +539,12 @@ def service_error_text(exc):
 
 
 def on_update_rejection(exc, marker, resolve):
-    """Handle a rejected or unresolved PUT; resolve() reports applied/in_flight/not_applied/unknown."""
+    """Use the work request and instance to distinguish capacity failures from unresolved writes."""
     info = service_error_text(exc)
-    capacity_lost = exc.status in (400, 409) and exc.code == "OutOfHostCapacity"
-    if capacity_lost or exc.status in (400, 401, 403, 404, 409, 412, 422, 429):
+    message = str(getattr(exc, "message", "")).strip().lower()
+    capacity_lost = exc.code == "OutOfHostCapacity" or (
+        exc.status == 500 and message.split(".", 1)[0] == "out of host capacity")
+    if exc.status in (400, 401, 403, 404, 409, 412, 422):
         marker.unlink()
         if capacity_lost:
             print("被拒（OutOfHostCapacity 宿主没空位）：实例没变，记录已清。")
@@ -412,14 +552,11 @@ def on_update_rejection(exc, marker, resolve):
         if exc.status in (409, 412):
             print("被拒（{}）：实例刚被改过，记录已清。".format(info))
             return 0
-        if exc.status == 429:
-            print("被限流（429），本轮停止，记录已清；把青龙任务间隔调大。")
-        else:
-            print("被拒（{}）：查 OCI 权限和配额，记录已清。".format(info))
+        print("被拒（{}）：查 OCI 权限和配额，记录已清。".format(info))
         return 1
     # A timeout or 5xx may mean the server already accepted the write; ask OCI before locking.
     state = resolve()
-    if state == "not_applied":
+    if state == "not_applied" or (state == "idle" and capacity_lost):
         marker.unlink()
         print("没受理（{}）：OCI 没改，实例没变，记录已清。".format(info))
         return 0
@@ -433,17 +570,10 @@ def on_update_rejection(exc, marker, resolve):
     return 1
 
 
-def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, attempts=1, gap=5, budget=90):
+def run_once(client, reader, tenancy_id, instance_id, *, apply, marker, stats, attempts, gap, budget):
+    """Only a retryable round returns None. All other outcomes end this cron invocation."""
     import oci
 
-    if apply:
-        # 固定秒触发的轮询会同时读同一个容量池；先错峰再开始整轮读写。
-        time.sleep(random.uniform(0, 5))
-
-    # BaseClient can replay HTTP requests on malformed response headers independently
-    # of NoneRetryStrategy. This is a one-shot process; do not replay a possible PUT.
-    os.environ["OCI_HEADER_PARSING_ERROR_MAX_RETRIES"] = "0"
-    client.base_client.session.max_redirects = 0  # 307/308 otherwise resend the PUT.
     no_retry = oci.retry.NoneRetryStrategy()
     models = oci.core.models
 
@@ -462,26 +592,18 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
                 time.sleep(pause)
                 pause = 5
 
-    # Compute work requests are served by a separate client; fall back if the SDK or config lacks it.
-    reader = client
-    if config is not None and getattr(oci, "work_requests", None) is not None:
-        try:
-            reader = oci.work_requests.WorkRequestClient(config, timeout=(10, 20), retry_strategy=no_retry)
-        except Exception:
-            reader = client
-
-    marker = marker_path(state_dir, instance_id)
-
     fresh = {"result": None}  # 失败后回读到的实例，供同一轮的下一次提交复用
 
-    def verify_after_failure(assume_absent_ok, request_id=None):
-        """applied / in_flight / not_applied / unknown for an unresolved PUT."""
+    def verify_after_failure(request_id=None):
+        """An empty list immediately after a PUT can precede work-request visibility."""
         request_state = work_request_status(reader, read_with_retry, request_id) if request_id else None
         if request_state == "succeeded":
             return "applied"
         try:
             latest_result = read_with_retry(lambda: client.get_instance(instance_id))
         except Exception as exc:
+            if getattr(exc, "status", None) == 429:
+                raise
             print("读取实例失败（{}），无法确认是否已提交。".format(exc_label(exc)))
             return "unknown"
         fresh["result"] = latest_result
@@ -494,16 +616,17 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
             return "not_applied"
         if request_state == "running":
             return "in_flight"
-        pending = update_in_flight(reader, read_with_retry, tenancy_id, instance_id)
+        pending = update_in_flight(reader, read_with_retry, compartment_id, instance_id)
         if pending:
             return "in_flight"
-        if pending is False or assume_absent_ok:
-            return "not_applied"
+        if pending is False:
+            return "idle"
         return "unknown"
 
     before_get = accepted_event(marker)
     result = read_with_retry(lambda: client.get_instance(instance_id))
     instance = result.data
+    compartment_id = getattr(instance, "compartment_id", None) or tenancy_id
     if instance.id != instance_id or instance.shape != SHAPE:
         raise ConfigError("实例 ID 不对或机型不是 VM.Standard.A1.Flex，未提交。")
     if instance.lifecycle_state != "RUNNING":
@@ -539,29 +662,35 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
         if writer:
             print("{}：上次提交还没结束，本轮跳过。".format(marker.name))
             return 0
-        if writer is None:
-            age = marker_age(marker)
-            if age is not None and age < STALE_SECONDS:
-                print("{}：写下不到 {} 秒，本轮跳过。".format(marker.name, STALE_SECONDS))
-                return 0
-        if update_in_flight(reader, read_with_retry, tenancy_id, instance_id):
-            print("{}：OCI 更新还没结束，本轮跳过。".format(marker.name))
+        age = marker_age(marker)
+        if age is not None and age < STALE_SECONDS:
+            print("上次提交距今不足 {} 秒，等待下次定时核对。".format(STALE_SECONDS))
             return 0
+        work_id = accepted_work_request_id(marker, before_get) if before_get else None
+        status = work_request_status(reader, read_with_retry, work_id) if work_id else None
+        if status == "running":
+            print("上次受理的工作请求仍在运行，等待下次定时核对。")
+            return 0
+        if status != "failed":
+            pending = update_in_flight(reader, read_with_retry, compartment_id, instance_id)
+            if pending is not False:
+                print("尚未确认上次更新已结束，保留记录，等待下次定时核对。")
+                return 0
+        if status == "succeeded":
+            latest = read_with_retry(lambda: client.get_instance(instance_id))
+            if latest.headers.get("etag") != result.headers.get("etag"):
+                print("工作请求成功后实例版本已变化，保留回执，下次定时核对新规格。")
+                return 0
         marker.unlink()
-        print("{}：上次没成功，实例没变，记录已清。".format(marker.name))
+        print("上次更新已结束，当前规格仍低于目标，继续尝试。")
 
     for attempt in range(1, attempts + 1):
-        if time.monotonic() >= deadline:
-            print("本轮用满 {} 秒上限，停止提交。".format(budget))
-            return 0
         if attempt > 1:
+            if time.monotonic() + gap >= deadline:
+                break
             time.sleep(gap)
             if result is None:
-                try:
-                    result = read_with_retry(lambda: client.get_instance(instance_id))
-                except Exception as exc:
-                    print("第 {} 次提交前：读实例失败（{}），跳过。".format(attempt, exc_label(exc)))
-                    return 0
+                result = read_with_retry(lambda: client.get_instance(instance_id))
             instance = result.data
             cfg = instance.shape_config
             if instance.lifecycle_state != "RUNNING" or not cfg:
@@ -574,6 +703,8 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
             if cfg.ocpus > CPU or cfg.memory_in_gbs > MEMORY:
                 print("CPU 或内存已超过目标，不做降配。")
                 return 0
+        if time.monotonic() >= deadline:
+            break
         etag = result.headers.get("etag") or result.headers.get("ETag")
         if not isinstance(etag, str) or etag.strip() in ("", "*"):
             raise ConfigError("实例没返回版本标记 ETag，未提交。")
@@ -584,28 +715,21 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
         if not event:
             print("另一个任务正在提交，本轮跳过。")
             return 0
-        print("第 {} 次提交：升到 4 OCPU / 24 GB。".format(attempt))
+        record_attempt(stats, attempt)
         try:
             response = client.update_instance(instance_id, target, if_match=etag, retry_strategy=no_retry)
         except oci.exceptions.ServiceError as exc:
-            # A 5xx usually still creates a work request; ask OCI whether it failed or is running.
-            request_id = work_request_id(exc)
-
-            def resolve(request_id=request_id):
-                return verify_after_failure(assume_absent_ok=True, request_id=request_id)
-
-            code = on_update_rejection(exc, marker, resolve)
-            if code != 0 or exc.status == 429:
+            if exc.status == 429:
+                record_rate_limit(stats, exc)
+                marker.unlink()
+                return 1
+            code = on_update_rejection(exc, marker, lambda: verify_after_failure(work_request_id(exc)))
+            if code != 0:
                 return code
             result = fresh["result"]  # 回读成功就省掉下一次提交前的读取
             continue  # 本次未被受理（多半是 500 缺容量），隔一会儿再试
         except Exception as exc:
-            if verify_after_failure(assume_absent_ok=False) == "not_applied":
-                marker.unlink()
-                print("没送到（{}）：请求没发出去，实例没变，记录已清。".format(exc_label(exc)))
-                result = fresh["result"]
-                continue
-            print("结果不明（{}）：记录留着，去 OCI 控制台确认。".format(exc_label(exc)))
+            print("提交结果不明（{}），保留记录，下次定时核对。".format(exc_label(exc)))
             return 1
         if response.status not in (200, 202):
             print("OCI 返回无法识别的内容，记录留着，去控制台确认。")
@@ -617,8 +741,11 @@ def run_once(client, tenancy_id, instance_id, *, apply, state_dir, config=None, 
             return 1
         print("OCI 已受理（第 {} 次提交），下轮核对规格。".format(attempt))
         return 0
-    print("本轮 {} 次提交都没成功，等下轮。".format(attempts))
-    return 0
+    else:
+        print("本轮 {} 次提交均未受理。".format(attempts))
+        return None
+    print("本轮提交预算 {} 秒已用完。".format(budget))
+    return None
 
 
 def main():
@@ -638,18 +765,33 @@ def main():
             file_location=os.environ.get("OCI_CONFIG_FILE", DEFAULT_CONFIG),
             profile_name=os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT"))
         oci.config.validate_config(config)
-        client = oci.core.ComputeClient(config, timeout=(10, 20), retry_strategy=oci.retry.NoneRetryStrategy())
-        return run_once(client, config["tenancy"], instance_id, apply=apply, state_dir=state_dir,
-                        config=config, attempts=attempts, gap=gap, budget=budget)
+        # Prevent implicit replays of a PUT on malformed headers or HTTP redirects.
+        os.environ["OCI_HEADER_PARSING_ERROR_MAX_RETRIES"] = "0"
+        no_retry = oci.retry.NoneRetryStrategy()
+        client = oci.core.ComputeClient(config, timeout=(10, 20), retry_strategy=no_retry)
+        client.base_client.session.max_redirects = 0
+        reader = client
+        if apply and getattr(oci, "work_requests", None) is not None:
+            try:
+                reader = oci.work_requests.WorkRequestClient(config, timeout=(10, 20), retry_strategy=no_retry)
+            except Exception:
+                reader = client
+        marker = marker_path(state_dir, instance_id)
+
+        def run_round(stats=None):
+            return run_once(client, reader, config["tenancy"], instance_id, apply=apply, marker=marker,
+                            stats=stats, attempts=attempts, gap=gap, budget=budget)
+
+        return poll_for_capacity(marker, run_round) if apply else run_check(marker, run_round)
     except ConfigError as exc:
         print(exc)
     except oci.exceptions.ServiceError as exc:
-        print("读取实例或容量失败：{}，未提交。".format(service_error_text(exc)))
+        print("OCI 调用失败（{}），本次运行结束。".format(service_error_text(exc)))
         if exc.status == 429:
             print("被限流，把青龙任务间隔调大。")
     except Exception as exc:
         print("任务失败（{}）：{}".format(exc_label(exc), str(exc)[:300]))
-        print("查 OCI 密钥、网络和状态目录；未提交。")
+        print("请检查 OCI 密钥、网络和状态目录。启用定时后，青龙会在下次触发时重新启动任务。")
     return 1
 
 
