@@ -29,6 +29,9 @@ new Env('OCI A1 原地升配')
   OCI_RESIZE_ACK      apply 必填：ACCEPT_COST_AND_REBOOT。4+24 整月运行超出目前 A1
                       免费额度，升配可能会重启；此值不是 Oracle 凭据。
   OCI_RESIZE_STATE_DIR  默认 /ql/data/oci-a1-resize。提交标记、累计次数与通知回执都保存在此持久卷。
+  OCI_RESIZE_LOG_FILE   默认 /ql/data/log/oci_a1_resize/poll.log。apply 的轮询输出写进这份自管
+                       日志：最新一行在最前面，只保留最近 OCI_RESIZE_LOG_LINES 行（默认 2000），
+                       因此文件不会无限增长。青龙「日志管理」里可直接打开。
   OCI_RESIZE_ATTEMPTS   每轮最多尝试提交几次，默认 2（1-5）。
   OCI_RESIZE_GAP_SECONDS  两次提交之间隔几秒，默认 5（1-60）。
   OCI_RESIZE_RUN_BUDGET_SECONDS  每轮可开始新提交的时间预算，默认 75 秒（30-110）。
@@ -55,10 +58,11 @@ TG 确认成功后不再重复发送。直发失败会尝试青龙系统通知�
 """
 
 import builtins
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from email.utils import parsedate_to_datetime
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -80,6 +84,8 @@ CPU, MEMORY = 4, 24
 ACK = "ACCEPT_COST_AND_REBOOT"
 DEFAULT_STATE = "/ql/data/oci-a1-resize"
 DEFAULT_CONFIG = "/ql/data/config/oci/config"
+DEFAULT_LOG_FILE = "/ql/data/log/oci_a1_resize/poll.log"
+DEFAULT_LOG_LINES = 2000
 INSTANCE_OCID = re.compile(r"ocid1\.instance\.[a-z0-9-]+\.[a-z0-9-]+\.[a-z0-9.-]+")
 # 已提交或意外退出后，给实例和工作请求列表留出状态同步时间。
 STALE_SECONDS = 90
@@ -87,6 +93,55 @@ STALE_SECONDS = 90
 
 class ConfigError(ValueError):
     pass
+
+
+class RollingLog:
+    """自管日志：最新一行在最前面，只保留最近若干行，文件大小恒定。"""
+
+    def __init__(self, path=DEFAULT_LOG_FILE, lines=DEFAULT_LOG_LINES):
+        self.path = Path(path)
+        self.lines = lines
+
+    def write(self, text):
+        import fcntl
+
+        stamp = datetime.now().strftime("%m-%d %H:%M:%S")
+        block = "".join("{} {}\n".format(stamp, line.rstrip("\n"))
+                        for line in str(text).splitlines() if line.strip())
+        if not block:
+            return
+        try:
+            self.path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+            with self.path.with_name(self.path.name + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    old = self.path.read_text("utf-8", errors="replace")
+                except (FileNotFoundError, OSError):
+                    old = ""
+                kept = (block + old).splitlines(keepends=True)[:self.lines]
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text("".join(kept), "utf-8")
+                os.replace(tmp, self.path)
+        except OSError as exc:
+            # 日志写不进去不能拖垮轮询，退回标准输出（青龙任务日志）。
+            sys.__stdout__.write("日志写入失败（{}）。\n".format(type(exc).__name__))
+
+    @contextmanager
+    def capture(self):
+        """把本进程输出改投到自管日志，青龙那边不再逐轮追加。"""
+        target = self
+
+        class Sink(io.TextIOBase):
+            def write(self, text):
+                target.write(text)
+                return len(text)
+
+            def flush(self):
+                return None
+
+        sink = Sink()
+        with redirect_stdout(sink), redirect_stderr(sink):
+            yield
 
 
 def settings(env):
@@ -102,6 +157,20 @@ def settings(env):
     if mode == "apply" and not state_dir.is_absolute():
         raise ConfigError("OCI_RESIZE_STATE_DIR 要用持久目录的绝对路径。")
     return instance_id, mode == "apply", state_dir
+
+
+def log_settings(env):
+    path = Path(env.get("OCI_RESIZE_LOG_FILE", "").strip() or DEFAULT_LOG_FILE).expanduser()
+    raw = env.get("OCI_RESIZE_LOG_LINES", "").strip()
+    if not raw:
+        return path, DEFAULT_LOG_LINES
+    try:
+        lines = int(raw)
+    except ValueError:
+        raise ConfigError("OCI_RESIZE_LOG_LINES 必须是整数。")
+    if not 50 <= lines <= 20000:
+        raise ConfigError("OCI_RESIZE_LOG_LINES 必须在 50 到 20000 之间。")
+    return path, lines
 
 
 def attempt_plan(env):
@@ -748,10 +817,18 @@ def run_once(client, reader, tenancy_id, instance_id, *, apply, marker, stats, a
     return None
 
 
+def report_failure(rolling, message):
+    if rolling is not None:
+        rolling.write(message)
+    print(message)
+
+
 def main():
+    rolling = None
     try:
         instance_id, apply, state_dir = settings(os.environ)
         attempts, gap, budget = attempt_plan(os.environ)
+        log_path, log_lines = log_settings(os.environ)
     except ConfigError as exc:
         print(exc)
         return 2
@@ -782,16 +859,22 @@ def main():
             return run_once(client, reader, config["tenancy"], instance_id, apply=apply, marker=marker,
                             stats=stats, attempts=attempts, gap=gap, budget=budget)
 
-        return poll_for_capacity(marker, run_round) if apply else run_check(marker, run_round)
+        if not apply:
+            return run_check(marker, run_round)
+        rolling = RollingLog(log_path, log_lines)
+        rolling.write("轮询进程启动（pid {}），每轮间隔 3-6 秒，日志保留最近 {} 行。".format(
+            os.getpid(), log_lines))
+        with rolling.capture():
+            return poll_for_capacity(marker, run_round)
     except ConfigError as exc:
-        print(exc)
+        report_failure(rolling, str(exc))
     except oci.exceptions.ServiceError as exc:
-        print("OCI 调用失败（{}），本次运行结束。".format(service_error_text(exc)))
+        report_failure(rolling, "OCI 调用失败（{}），本次运行结束。".format(service_error_text(exc)))
         if exc.status == 429:
-            print("被限流，把青龙任务间隔调大。")
+            report_failure(rolling, "被限流，把青龙任务间隔调大。")
     except Exception as exc:
-        print("任务失败（{}）：{}".format(exc_label(exc), str(exc)[:300]))
-        print("请检查 OCI 密钥、网络和状态目录。启用定时后，青龙会在下次触发时重新启动任务。")
+        report_failure(rolling, "任务失败（{}）：{}".format(exc_label(exc), str(exc)[:300]))
+        report_failure(rolling, "请检查 OCI 密钥、网络和状态目录；下次定时会重新启动任务。")
     return 1
 
 
